@@ -8,6 +8,7 @@ public final class Track {
     public final short[] data;
     public volatile float volume = 0.8f; // 0..1.5
     public volatile boolean muted = false;
+    public volatile boolean solo = false;
     /** Uso interno del mezclador (suavizado de ganancia). */
     float currentGain = -1f;
 

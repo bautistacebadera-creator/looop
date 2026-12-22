@@ -64,3 +64,30 @@ según el modelo. GitHub Actions hace lo mismo sin tocar nada.
 - **EXPORTAR** guarda un WAV con la mezcla, donde elijas.
 - Los proyectos se guardan solos; volvé con **‹** para cerrarlos.
 - Usá auriculares: si no, el micrófono capta el metrónomo y las otras capas.
+
+
+---
+
+# Versión 0.2 — qué cambió
+
+**Latencia**
+- El audio ahora usa **Oboe** (el motor de baja latencia de Google) con entrada y salida sincronizadas. Si en tu equipo no arranca, la app cae sola al motor clásico.
+- **⚙ → LATENCIA → MEDIR AUTOMÁTICAMENTE**: mide cuánto tarda el sonido en ir y volver, y corrige las grabaciones para que queden en tempo. Hacelo una vez (sin auriculares, volumen alto, en silencio). Queda guardado.
+- Arriba, debajo del nombre del proyecto, se ve el motor en uso y la latencia aplicada.
+- **MONITOR**: escuchás lo que tocás a través de la app (usá auriculares).
+
+**Opciones nuevas**
+- **∞ (libre)**: la primera capa dura hasta que tocás REC otra vez; se ajusta al compás más cercano. Las capas siguientes usan el largo de la primera.
+- **S** en cada pista: solo.
+- **TAP**: marcás el tempo con toques.
+- Volumen del metrónomo y volumen general (en ⚙).
+- Tiempos por compás pasó a ⚙.
+
+**Pendiente:** exportar a MP3.
+
+# Cómo actualizar
+
+1. Subí `src.zip` a tu repositorio (Add file → Upload files → Commit).
+2. **Actions → Descomprimir → Run workflow** (en vista de computadora). Espera el tilde verde.
+3. **Actions → Compilar APK → Run workflow**. Esta vez tarda más (8 a 12 minutos) porque descarga el kit de compilación nativo.
+4. Bajá **LOOP-apk**, instalá encima de la versión anterior: tus proyectos se conservan.

@@ -16,7 +16,7 @@ import com.loop.core.EngineCore;
  * en el mismo hilo, bloque a bloque, y se las entrega a EngineCore.process().
  * AudioTrack usa PERFORMANCE_MODE_LOW_LATENCY (en Android 8.1+ usa AAudio por debajo).
  */
-public final class AudioIO {
+public final class AudioIO implements AudioBackend {
     private final EngineCore core;
     private volatile boolean running;
     private Thread thread;
@@ -28,12 +28,11 @@ public final class AudioIO {
 
     public AudioIO(EngineCore core) { this.core = core; }
 
-    public String getLastError() { return lastError; }
+    @Override public String getLastError() { return lastError; }
     public int getUnderruns() { return underruns; }
     public int getChunkFrames() { return chunk; }
 
-    /** @return null si arrancó bien, o un mensaje de error legible. */
-    public String start(Context ctx) {
+    @Override public String start(Context ctx) {
         if (running) return null;
         lastError = null;
         final int sr = core.sampleRate;
@@ -84,7 +83,7 @@ public final class AudioIO {
         return null;
     }
 
-    public void stop() {
+    @Override public void stop() {
         running = false;
         if (thread != null) {
             try { thread.join(1500); } catch (InterruptedException ignored) { }
@@ -105,7 +104,6 @@ public final class AudioIO {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         final int n = chunk;
         short[] in = new short[n];
-        float[] out = new float[n];
         short[] pcm = new short[n];
         try {
             rec.startRecording();
@@ -123,11 +121,7 @@ public final class AudioIO {
                     got += r;
                 }
                 if (!running) break;
-                core.process(in, out, n);
-                for (int i = 0; i < n; i++) {
-                    float v = out[i] * 32767f; // ya viene limitado por el núcleo
-                    pcm[i] = (short) (v > 32767f ? 32767 : (v < -32768f ? -32768 : Math.round(v)));
-                }
+                core.processPcm(in, pcm, n);
                 int w = 0;
                 while (w < n) {
                     int r = track.write(pcm, w, n - w);
@@ -145,5 +139,18 @@ public final class AudioIO {
         } catch (Exception e) {
             lastError = "Error de audio: " + e.getMessage();
         }
+    }
+
+    @Override public String name() { return "Clásico"; }
+
+    @Override public boolean needsRestart() { return false; }
+
+    @Override public int estimateRoundTripFrames() {
+        if (track == null) return 0;
+        return track.getBufferSizeInFrames() + chunk * 3 + core.sampleRate / 50; // + ~20 ms de entrada y sistema
+    }
+
+    @Override public String describe() {
+        return "Clásico (AudioTrack/AudioRecord)\nráfaga " + chunk + " · cortes " + underruns;
     }
 }

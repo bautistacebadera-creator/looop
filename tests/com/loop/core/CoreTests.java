@@ -248,6 +248,263 @@ public class CoreTests {
         check(st.list().isEmpty(), "eliminar proyecto");
     }
 
+
+    static float peakOf(float[] a, int from) { float m = 0; for (int i = from; i < a.length; i++) m = Math.max(m, Math.abs(a[i])); return m; }
+
+    /** Entrada constante, para medir ganancias. */
+    static float[] runConst(EngineCore e, short value, int chunks) {
+        float[] all = new float[chunks * CHUNK]; short[] in = new short[CHUNK]; java.util.Arrays.fill(in, value);
+        float[] out = new float[CHUNK];
+        for (int c = 0; c < chunks; c++) { e.process(in, out, CHUNK); System.arraycopy(out, 0, all, c * CHUNK, CHUNK); }
+        return all;
+    }
+
+    static void testMixerLoopWrap() {
+        System.out.println("[mezclador por pista: vuelta del loop]");
+        EngineCore e = new EngineCore(SR);
+        e.setMetronomeOn(false); e.setCountInBeats(0);
+        short[] ramp = new short[1000]; for (int i = 0; i < ramp.length; i++) ramp[i] = (short) i;
+        e.addLoadedTrack("r", 1, ramp, 1.0f, false);
+        e.togglePlay();
+        float[] o = runConst(e, (short) 0, 20);
+        boolean ok = true;
+        for (int p = 300; p < o.length; p++) { float exp = (p % 1000) / 32768f; if (Math.abs(o[p] - exp) > 1e-4f) { ok = false; break; } }
+        check(ok, "cada muestra de salida coincide con p % largo, cruzando bloques de 256");
+    }
+
+    static void testPcmOutput() {
+        System.out.println("[salida PCM16]");
+        EngineCore e = new EngineCore(SR);
+        e.setMetronomeOn(false); e.setCountInBeats(0);
+        short[] k = new short[4000]; java.util.Arrays.fill(k, (short) 16000);
+        e.addLoadedTrack("k", 1, k, 1.0f, false);
+        e.togglePlay();
+        short[] in = new short[CHUNK], out = new short[CHUNK];
+        for (int i = 0; i < 4; i++) e.processPcm(in, out, CHUNK);
+        check(out[100] == Math.round((16000 / 32768f) * 32767f), "valor PCM correcto (" + out[100] + ")");
+        short[] big = new short[CHUNK * 5], bigOut = new short[CHUNK * 5];
+        e.processPcm(big, bigOut, big.length);
+        check(bigOut[bigOut.length - 1] == out[100], "bloques más grandes que el interno también funcionan");
+    }
+
+    static void testSolo() {
+        System.out.println("[solo]");
+        EngineCore e = new EngineCore(SR);
+        e.setMetronomeOn(false); e.setCountInBeats(0);
+        short[] a = new short[48000]; java.util.Arrays.fill(a, (short) 8000);
+        short[] b = new short[48000]; java.util.Arrays.fill(b, (short) 16000);
+        Track ta = e.addLoadedTrack("a", 1, a, 1.0f, false);
+        Track tb = e.addLoadedTrack("b", 1, b, 1.0f, false);
+        e.togglePlay();
+        float both = runConst(e, (short) 0, 6)[5 * CHUNK + 10];
+        check(Math.abs(both - (8000 + 16000) / 32768f) < 1e-3f, "sin solo suenan las dos");
+        tb.solo = true;
+        float[] o = runConst(e, (short) 0, 6);
+        check(Math.abs(o[5 * CHUNK + 10] - 16000 / 32768f) < 1e-3f, "con solo en B suena solo B");
+        tb.muted = true;
+        o = runConst(e, (short) 0, 6);
+        check(peakOf(o, 3 * CHUNK) == 0f, "una pista en solo pero silenciada no suena y no deja pasar a las otras");
+        tb.muted = false; tb.solo = false;
+        o = runConst(e, (short) 0, 6);
+        check(Math.abs(o[5 * CHUNK + 10] - both) < 1e-3f, "al quitar el solo vuelven todas");
+        ta.solo = true;
+        short[] mix = Exporter.mixdown(java.util.Arrays.asList(ta, tb));
+        check(Math.abs(mix[100] / 32767f - 8000 / 32768f) < 1e-3f, "la exportación también respeta el solo");
+    }
+
+    static void testMonitorAndMaster() {
+        System.out.println("[monitor de entrada y volumen general]");
+        EngineCore e = new EngineCore(SR);
+        e.setMetronomeOn(false);
+        float[] o = runConst(e, (short) 8192, 4);
+        check(peakOf(o, 0) == 0f, "monitor apagado: silencio");
+        e.setMonitorOn(true);
+        o = runConst(e, (short) 8192, 4);
+        check(Math.abs(o[500] - 0.25f) < 1e-4f, "monitor encendido pasa la entrada (" + o[500] + ")");
+        e.setMonitorGain(0.5f);
+        o = runConst(e, (short) 8192, 4);
+        check(Math.abs(o[500] - 0.125f) < 1e-4f, "ganancia de monitor");
+        e.setMonitorGain(1f); e.setMasterVolume(0.5f);
+        o = runConst(e, (short) 8192, 4);
+        check(Math.abs(o[500] - 0.125f) < 1e-4f, "volumen general");
+        e.setMasterVolume(1f); e.setCountInBeats(0); e.togglePlay();
+        o = runConst(e, (short) 8192, 4);
+        check(Math.abs(o[500] - 0.25f) < 1e-4f, "el monitor sigue sonando mientras reproduce");
+        e.setMonitorGain(2f);
+        o = runConst(e, (short) 32767, 4);
+        check(peakOf(o, 0) <= 1f, "monitor fuerte tampoco satura");
+        // el monitor no se graba dos veces ni se mezcla en la toma: la toma es la entrada cruda
+    }
+
+    static void testMetronomeVolume() {
+        System.out.println("[volumen del metrónomo]");
+        EngineCore a = new EngineCore(SR), b = new EngineCore(SR);
+        a.setCountInBeats(0); b.setCountInBeats(0); b.setMetronomeVolume(0.5f);
+        a.togglePlay(); b.togglePlay();
+        float pa = peakOf(runConst(a, (short) 0, 8), 0), pb = peakOf(runConst(b, (short) 0, 8), 0);
+        check(pa > 0.1f && Math.abs(pb / pa - 0.5f) < 0.02f, "mitad de volumen = mitad de nivel (" + pb / pa + ")");
+        b.setMetronomeVolume(0f);
+        check(peakOf(runConst(b, (short) 0, 8), 0) == 0f, "volumen 0 = silencio");
+    }
+
+    static void testFreeLoop() {
+        System.out.println("[loop libre]");
+        EngineCore e = new EngineCore(SR);
+        e.setBpm(120); e.setCountInBeats(0); e.setMetronomeOn(false); e.setFreeLength(true);
+        Sim s = new Sim(e);
+        int bar = e.framesPerBar();
+        e.toggleRecord();
+        s.run(738);                                    // ~1,97 compases
+        check(e.getRecState() == EngineCore.REC_RECORDING && e.isRecordingFreeOpen(), "grabando con loop abierto");
+        e.toggleRecord();                              // cerrar un poco antes del compás 2
+        s.run(1);
+        check(!e.isRecordingFreeOpen() && e.getRecState() == EngineCore.REC_RECORDING, "se cerró pero termina de grabar hasta el compás");
+        s.run(3 * bar / CHUNK + 8);
+        e.pumpPending(); s.run(2);
+        check(e.getTracks().size() == 1, "apareció la pista");
+        Track t = e.getTracks().get(0);
+        check(t.bars == 2 && t.data.length == 2 * bar, "redondeó a 2 compases exactos (" + t.bars + ", " + t.data.length + ")");
+        check(t.data[0] == 1 && t.data[bar + 5] == (short) ((bar + 5) % 30000 + 1), "contenido alineado desde el inicio, sin huecos");
+        check(t.data[2 * bar - 1] == (short) ((2 * bar - 1) % 30000 + 1), "la última muestra está completa");
+
+        // segunda capa en modo libre: usa el largo de la base
+        e.toggleRecord(); s.run(1);
+        s.run(3 * bar / CHUNK + 8); e.pumpPending(); s.run(2);
+        check(e.getTracks().size() == 2 && e.getTracks().get(1).bars == 2, "con una base, la capa libre usa el largo de la base");
+
+        // un toque muy corto = 1 compás
+        EngineCore e2 = new EngineCore(SR);
+        e2.setBpm(120); e2.setCountInBeats(0); e2.setMetronomeOn(false); e2.setFreeLength(true);
+        Sim s2 = new Sim(e2);
+        e2.toggleRecord(); s2.run(100); e2.toggleRecord(); s2.run(2 * bar / CHUNK + 8); e2.pumpPending(); s2.run(2);
+        check(e2.getTracks().size() == 1 && e2.getTracks().get(0).bars == 1, "un toque corto da 1 compás como mínimo");
+
+        // cancelar con cuenta regresiva
+        EngineCore e3 = new EngineCore(SR);
+        e3.setBpm(120); e3.setCountInBeats(2); e3.setMetronomeOn(false); e3.setFreeLength(true);
+        Sim s3 = new Sim(e3);
+        e3.toggleRecord(); s3.run(10); e3.toggleRecord(); s3.run(2);
+        check(e3.getRecState() == EngineCore.REC_NONE && e3.getTracks().isEmpty(), "tocar REC en la cuenta regresiva cancela");
+
+        // tope: no se puede pasar de FREE_MAX_BARS ni de 90 s
+        EngineCore e4 = new EngineCore(SR);
+        e4.setBpm(240); e4.setCountInBeats(0); e4.setMetronomeOn(false); e4.setFreeLength(true);
+        Sim s4 = new Sim(e4);
+        e4.toggleRecord();
+        s4.run(30 * SR / CHUNK);                       // 30 s a 240 BPM (compás 4 s = 0,25 s... 16 compases/4 s)
+        check(e4.getRecState() != EngineCore.REC_NONE || e4.getTracks().size() <= 1, "no se rompe con tomas largas");
+        e4.toggleRecord(); s4.run(2 * SR / CHUNK); e4.pumpPending(); s4.run(2);
+        Track t4 = e4.getTracks().get(0);
+        check(t4.bars >= 1 && t4.bars <= EngineCore.FREE_MAX_BARS && t4.data.length == t4.bars * e4.framesPerBar(), "el largo es siempre un número entero de compases");
+    }
+
+    static void testCalibration() {
+        System.out.println("[calibración de latencia]");
+        int delay = 3333;
+        EngineCore e = new EngineCore(SR);
+        e.startCalibration();
+        float[] hist = new float[SR * 6];              // salida reciente, para simular el aire
+        long frame = 0; Random rnd = new Random(5);
+        float[] out = new float[CHUNK]; short[] in = new short[CHUNK];
+        int guard = 0;
+        while (e.getCalState() != EngineCore.CAL_DONE && guard++ < 2000) {
+            for (int i = 0; i < CHUNK; i++) {
+                long f = frame + i;
+                float echo = f - delay >= 0 ? hist[(int) ((f - delay) % hist.length)] : 0f;
+                in[i] = (short) Math.round(echo * 0.3f * 32767f + (rnd.nextFloat() - 0.5f) * 200f);
+            }
+            e.process(in, out, CHUNK);
+            for (int i = 0; i < CHUNK; i++) hist[(int) ((frame + i) % hist.length)] = out[i];
+            frame += CHUNK;
+        }
+        check(e.getCalState() == EngineCore.CAL_DONE, "la medición termina sola");
+        e.pumpPending();
+        int r = e.takeCalibrationResult();
+        check(r >= delay - 2 && r <= delay + 2, "mide el retardo simulado: " + r + " vs " + delay);
+        check(e.takeCalibrationResult() == EngineCore.CAL_NO_RESULT, "el resultado se consume una vez");
+
+        // silencio total: no inventa un resultado
+        EngineCore q = new EngineCore(SR);
+        q.startCalibration();
+        short[] zeros = new short[CHUNK];
+        guard = 0;
+        while (q.getCalState() != EngineCore.CAL_DONE && guard++ < 2000) q.process(zeros, out, CHUNK);
+        q.pumpPending();
+        check(q.takeCalibrationResult() == EngineCore.CAL_FAILED, "sin señal devuelve error, no un número");
+
+        // detector con ruido fuerte e inestable
+        short[] noisy = new short[SR * 4];
+        for (int i = 0; i < noisy.length; i++) noisy[i] = (short) ((rnd.nextFloat() - 0.5f) * 30000f);
+        check(LatencyDetector.estimate(noisy, SR, SR / 2, SR / 2, 5) == -1, "con ruido fuerte parejo no confía en la medición");
+        short[] jitter = new short[SR * 4];
+        int[] d = {2000, 2000 + 2000, 2000, 2000 + 3000, 2000};
+        for (int k = 0; k < 5; k++) jitter[SR / 2 + k * (SR / 2) + d[k]] = 9000;
+        check(LatencyDetector.estimate(jitter, SR, SR / 2, SR / 2, 5) == -1, "retardos muy dispares se descartan");
+        short[] good = new short[SR * 4];
+        int[] g = {2000, 2100, 1990, 2050, 2010};
+        for (int k = 0; k < 5; k++) good[SR / 2 + k * (SR / 2) + g[k]] = 9000;
+        check(LatencyDetector.estimate(good, SR, SR / 2, SR / 2, 5) == 2010, "con pequeña variación usa la mediana");
+        short[] two = new short[SR * 4];
+        two[SR / 2 + 2000] = 9000; two[SR + 2000] = 9000;
+        check(LatencyDetector.estimate(two, SR, SR / 2, SR / 2, 5) == -1, "con menos de 3 clics detectados falla");
+    }
+
+    static void testTapTempo() {
+        System.out.println("[tap tempo]");
+        TapTempo t = new TapTempo();
+        check(t.tap(1000) == -1, "un toque solo no alcanza");
+        check(t.tap(1500) == 120, "500 ms = 120 BPM");
+        t.tap(2000); t.tap(2500);
+        check(t.tap(3000) == 120, "se mantiene con varios toques");
+        check(t.tap(10000) == -1, "una pausa larga reinicia");
+        t.tap(10400);
+        check(t.tap(10800) == 150, "400 ms = 150 BPM");
+        TapTempo f = new TapTempo(); f.tap(0);
+        check(f.tap(100) == EngineCore.BPM_MAX, "se limita al máximo");
+        TapTempo sl = new TapTempo(); sl.tap(0);
+        check(sl.tap(1900) == 32, "1900 ms = 32 BPM");
+    }
+
+    static void testResampler() {
+        System.out.println("[cambio de frecuencia de muestreo]");
+        int bars = 2, bpm = 100, bpb = 4;
+        int fromRate = 44100, toRate = 48000;
+        int lenIn = bars * bpb * Math.round(fromRate * 60f / bpm);
+        int lenOut = bars * bpb * Math.round(toRate * 60f / bpm);
+        short[] in = new short[lenIn];
+        for (int i = 0; i < lenIn; i++) in[i] = (short) Math.round(10000 * Math.sin(2 * Math.PI * 3 * i / lenIn));
+        short[] out = Resampler.loop(in, fromRate, toRate, lenOut);
+        check(out.length == lenOut, "largo exacto en compases (" + out.length + ")");
+        double err = 0; for (int j = 0; j < lenOut; j++) err = Math.max(err, Math.abs(out[j] - 10000 * Math.sin(2 * Math.PI * 3 * j / lenOut)));
+        check(err < 15, "forma de onda intacta, error máx " + err);
+        short[] same = Resampler.loop(in, 44100, 44100, lenIn);
+        check(Arrays.equals(same, in), "misma frecuencia: copia idéntica");
+    }
+
+    static void testProjectNewFields() throws IOException {
+        System.out.println("[proyecto: ajustes nuevos]");
+        File dir = new File(System.getProperty("java.io.tmpdir"), "looptest2_" + System.nanoTime());
+        ProjectStore st = new ProjectStore(dir);
+        String id = st.create("x");
+        ProjectStore.Loaded fresh = st.load(id);
+        check(fresh.masterVol == 1f && fresh.metroVol == 1f && !fresh.freeLen, "valores por defecto");
+        EngineCore e = new EngineCore(SR);
+        e.setFreeLength(true); e.setMasterVolume(0.7f); e.setMetronomeVolume(0.4f); e.setMonitorGain(1.5f);
+        st.save(id, "x", e);
+        ProjectStore.Loaded l = st.load(id);
+        check(l.freeLen && Math.abs(l.masterVol - 0.7f) < 1e-6 && Math.abs(l.metroVol - 0.4f) < 1e-6 && Math.abs(l.monitorGain - 1.5f) < 1e-6, "se guardan y se recuperan");
+        // un proyecto viejo (sin las claves nuevas) sigue abriendo
+        File pf = new File(dir, id + "/project.txt");
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new FileReader(pf))) {
+            String line; while ((line = r.readLine()) != null) if (!line.startsWith("freeLen") && !line.startsWith("masterVol") && !line.startsWith("metroVol") && !line.startsWith("monitorGain")) sb.append(line).append('\n');
+        }
+        try (FileWriter w = new FileWriter(pf)) { w.write(sb.toString()); }
+        ProjectStore.Loaded old = st.load(id);
+        check(old.masterVol == 1f && !old.freeLen && old.bpm == e.getBpm(), "proyecto de la versión anterior se abre con valores por defecto");
+        st.delete(id);
+    }
+
     public static void main(String[] args) throws Exception {
         testMath();
         testRecordAndLoop();
@@ -260,6 +517,16 @@ public class CoreTests {
         testMetronome();
         testExportWav();
         testProjects();
+        testMixerLoopWrap();
+        testPcmOutput();
+        testSolo();
+        testMonitorAndMaster();
+        testMetronomeVolume();
+        testFreeLoop();
+        testCalibration();
+        testTapTempo();
+        testResampler();
+        testProjectNewFields();
         System.out.println("\n" + passed + " ok, " + failed + " fallaron");
         System.exit(failed == 0 ? 0 : 1);
     }

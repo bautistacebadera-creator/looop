@@ -3,22 +3,26 @@ package com.loop.app;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -27,14 +31,16 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.Spinner;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
-import android.widget.AdapterView;
 
 import com.loop.core.EngineCore;
 import com.loop.core.Exporter;
 import com.loop.core.Metronome;
 import com.loop.core.ProjectStore;
+import com.loop.core.Resampler;
+import com.loop.core.TapTempo;
 import com.loop.core.Track;
 import com.loop.core.WavWriter;
 
@@ -47,22 +53,24 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     // ---- Paleta: monocromo + un acento ----
     static final int BG = 0xFF0E0E10, PANEL = 0xFF18181B, PANEL2 = 0xFF222226, LINE = 0xFF2E2E33;
-    static final int TEXT = 0xFFE8E8EA, DIM = 0xFF8A8A92, ACCENT = 0xFFFF4B3E, OKC = 0xFFE8E8EA;
+    static final int TEXT = 0xFFE8E8EA, DIM = 0xFF8A8A92, ACCENT = 0xFFFF4B3E;
     static final int[] TRACK_COLORS = {0xFFE8E8EA, 0xFFB9B9C2, 0xFF9AA7B8, 0xFFB8A99A, 0xFF9AB8A9, 0xFFB89AA9};
-    static final int SAMPLE_RATE = 48000;
     static final int REQ_MIC = 11, REQ_EXPORT = 22;
+    static final int TAG_FREE = -2, TAG_CUSTOM = -1;
 
     private ProjectStore store;
     private EngineCore engine;
-    private AudioIO audio;
+    private AudioBackend audio;
+    private SharedPreferences prefs;
     private String currentId, currentName;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final TapTempo tapTempo = new TapTempo();
     private FrameLayout root;
 
     // Looper UI
-    private TextView posText, bpmText, bpbText, nameText, levelText;
-    private Button recBtn, playBtn, metroBtn;
+    private TextView posText, bpmText, nameText, infoText;
+    private Button recBtn, playBtn, metroBtn, monBtn;
     private LinearLayout trackList;
     private final List<Button> barChips = new ArrayList<>();
     private LevelBar levelBar;
@@ -73,21 +81,29 @@ public class MainActivity extends Activity {
     private String pendingOpenId;
     private long blinkT = 0;
     private String shownError;
+    private long lastRestartMs = 0;
+
+    // Calibración
+    private AlertDialog calDialog;
+    private Runnable calPoll;
 
     // =====================================================================
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        prefs = getSharedPreferences("loop", Context.MODE_PRIVATE);
         store = new ProjectStore(new java.io.File(getFilesDir(), "projects"));
         root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         setContentView(root);
+        Warmup.start();
         showHome();
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        abortCalibration();
         if (looperVisible && engine != null) {
             engine.stop();
             saveNow();
@@ -182,6 +198,15 @@ public class MainActivity extends Activity {
     interface TextCb { void on(String s); }
     interface IntCb { void on(int v); }
 
+    int deviceRate() {
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            int r = Integer.parseInt(am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE));
+            if (r >= 8000 && r <= 192000) return r;
+        } catch (Exception ignored) { }
+        return 48000;
+    }
+
     // =====================================================================
     //  Pantalla de inicio: proyectos
     // =====================================================================
@@ -268,18 +293,24 @@ public class MainActivity extends Activity {
         }
         try {
             ProjectStore.Loaded l = store.load(id);
-            EngineCore e = new EngineCore(SAMPLE_RATE);
+            final int rate = deviceRate();
+            EngineCore e = new EngineCore(rate);
             e.setBpm(l.bpm); e.setBeatsPerBar(l.beatsPerBar);
             e.setCountInBeats(l.countIn); e.setMetronomeOn(l.metroOn);
             e.setMetronomeSound(l.metroSound); e.setLatencyCompFrames(l.latencyComp);
-            e.setPendingBars(l.pendingBars);
-            for (ProjectStore.TrackData t : l.tracks) e.addLoadedTrack(t.name, t.bars, t.pcm, t.volume, t.muted);
+            e.setMasterVolume(l.masterVol); e.setMetronomeVolume(l.metroVol); e.setMonitorGain(l.monitorGain);
+            e.setPendingBars(l.pendingBars); e.setFreeLength(l.freeLen);
+            for (ProjectStore.TrackData t : l.tracks) {
+                short[] pcm = t.pcm;
+                if (l.sampleRate != rate) // el proyecto se grabó en otro equipo: se adapta al largo exacto en compases
+                    pcm = Resampler.loop(pcm, l.sampleRate, rate, t.bars * e.framesPerBar());
+                e.addLoadedTrack(t.name, t.bars, pcm, t.volume, t.muted);
+            }
             engine = e; currentId = id; currentName = l.name;
         } catch (Exception ex) {
             toast("No se pudo abrir el proyecto: " + ex.getMessage());
             return;
         }
-        audio = new AudioIO(engine);
         showLooper();
         startAudio();
     }
@@ -294,10 +325,49 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Arranca Oboe; si no se puede (o el usuario lo pidió), usa el motor clásico. */
     void startAudio() {
         shownError = null;
-        String err = audio.start(this);
-        if (err != null) new AlertDialog.Builder(this).setTitle("Audio").setMessage(err).setPositiveButton("OK", null).show();
+        audio = null;
+        boolean wantClassic = prefs.getInt("engine", 0) == 1;
+        if (!wantClassic && NativeAudio.LOADED) {
+            AudioBackend nb = new NativeAudio(engine);
+            String err = nb.start(this);
+            if (err == null) audio = nb;
+            else toast("Oboe no arrancó (" + err + "). Uso el motor clásico.");
+        }
+        if (audio == null) {
+            AudioBackend jb = new AudioIO(engine);
+            String err = jb.start(this);
+            if (err != null) {
+                new AlertDialog.Builder(this).setTitle("Audio").setMessage(err).setPositiveButton("OK", null).show();
+                return;
+            }
+            audio = jb;
+        }
+        applyLatency();
+    }
+
+    void restartAudio() {
+        lastRestartMs = SystemClock.elapsedRealtime();
+        if (audio != null) audio.stop();
+        startAudio();
+    }
+
+    /** Compensación: la medida (si hay) o una estimación hasta que se mida. */
+    void applyLatency() {
+        if (audio == null || engine == null) return;
+        int ms = prefs.getInt("cal_" + audio.name(), -1);
+        int frames = ms >= 0 ? ms * engine.sampleRate / 1000 : audio.estimateRoundTripFrames();
+        engine.setLatencyCompFrames(frames);
+        refreshInfo();
+    }
+
+    void refreshInfo() {
+        if (infoText == null || audio == null || engine == null) return;
+        int ms = Math.round(engine.getLatencyCompFrames() * 1000f / engine.sampleRate);
+        boolean measured = prefs.getInt("cal_" + audio.name(), -1) >= 0;
+        infoText.setText(audio.name() + " · latencia " + ms + " ms" + (measured ? "" : " (estimada)"));
     }
 
     void saveNow() {
@@ -309,6 +379,7 @@ public class MainActivity extends Activity {
 
     void closeProject() {
         ui.removeCallbacks(ticker);
+        abortCalibration();
         if (engine != null) engine.stop();
         saveNow();
         if (audio != null) audio.stop();
@@ -339,21 +410,27 @@ public class MainActivity extends Activity {
         Button back = btn("‹", PANEL2, TEXT, 22);
         back.setOnClickListener(v -> closeProject());
         top.addView(back, lp(dp(48), dp(44), 0));
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        names.setPadding(dp(12), 0, dp(8), 0);
         nameText = label(currentName, 17, TEXT, true);
         nameText.setSingleLine(true);
-        nameText.setPadding(dp(12), 0, dp(8), 0);
         nameText.setOnClickListener(v -> promptText("Nombre del proyecto", currentName, nn -> {
             currentName = nn; nameText.setText(nn);
             try { store.rename(currentId, nn); } catch (Exception e) { toast("Error: " + e.getMessage()); }
             saveNow();
         }));
-        top.addView(nameText, lp(0, -2, 1f));
+        names.addView(nameText);
+        infoText = label("", 11, DIM, false);
+        infoText.setSingleLine(true);
+        names.addView(infoText);
+        top.addView(names, lp(0, -2, 1f));
         Button exp = btn("EXPORTAR", PANEL2, TEXT, 13);
         exp.setOnClickListener(v -> startExport());
         top.addView(exp, lp(-2, dp(44), 0));
         col.addView(top, lp(-1, -2, 0));
 
-        // --- Tempo / compás / metrónomo ---
+        // --- Tempo / metrónomo / ajustes ---
         LinearLayout tempo = new LinearLayout(this);
         tempo.setGravity(Gravity.CENTER_VERTICAL);
         tempo.setBackground(rect(PANEL, 14, LINE));
@@ -361,26 +438,30 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams tlp = lp(-1, -2, 0); tlp.topMargin = dp(12);
         col.addView(tempo, tlp);
 
-        tempo.addView(label("BPM", 11, DIM, true));
-        Button bm = btn("−", PANEL2, TEXT, 18); tempo.addView(bm, lp(dp(42), dp(40), 0));
+        Button bm = btn("−", PANEL2, TEXT, 18); tempo.addView(bm, lp(dp(40), dp(40), 0));
+        LinearLayout bpmBox = new LinearLayout(this);
+        bpmBox.setOrientation(LinearLayout.VERTICAL);
+        bpmBox.setGravity(Gravity.CENTER_HORIZONTAL);
+        bpmBox.addView(label("BPM", 9, DIM, true));
         bpmText = label("", 20, TEXT, true); bpmText.setGravity(Gravity.CENTER);
-        tempo.addView(bpmText, lp(dp(58), -2, 0));
-        Button bp = btn("+", PANEL2, TEXT, 18); tempo.addView(bp, lp(dp(42), dp(40), 0));
+        bpmBox.addView(bpmText);
+        tempo.addView(bpmBox, lp(dp(56), -2, 0));
+        Button bp = btn("+", PANEL2, TEXT, 18); tempo.addView(bp, lp(dp(40), dp(40), 0));
         bm.setOnClickListener(v -> changeBpm(-1));
         bp.setOnClickListener(v -> changeBpm(+1));
         bpmText.setOnClickListener(v -> {
             if (engine.isTempoLocked()) { toast("Para cambiar el BPM borrá todas las pistas"); return; }
             promptNumber("BPM", engine.getBpm(), EngineCore.BPM_MIN, EngineCore.BPM_MAX, n -> { engine.setBpm(n); refreshTempo(); saveNow(); });
         });
-
-        View sp = new View(this); tempo.addView(sp, lp(dp(8), 1, 0));
-        tempo.addView(label("TIEMPOS", 11, DIM, true));
-        Button cm = btn("−", PANEL2, TEXT, 18); tempo.addView(cm, lp(dp(38), dp(40), 0));
-        bpbText = label("", 18, TEXT, true); bpbText.setGravity(Gravity.CENTER);
-        tempo.addView(bpbText, lp(dp(34), -2, 0));
-        Button cp = btn("+", PANEL2, TEXT, 18); tempo.addView(cp, lp(dp(38), dp(40), 0));
-        cm.setOnClickListener(v -> changeBpb(-1));
-        cp.setOnClickListener(v -> changeBpb(+1));
+        Button tap = btn("TAP", PANEL2, TEXT, 12);
+        tap.setOnClickListener(v -> {
+            int b = tapTempo.tap(SystemClock.elapsedRealtime());
+            if (b < 0) return;
+            if (engine.isTempoLocked()) { toast("Para cambiar el BPM borrá todas las pistas"); return; }
+            engine.setBpm(b); refreshTempo(); saveNow();
+        });
+        LinearLayout.LayoutParams tapLp = lp(dp(50), dp(40), 0); tapLp.leftMargin = dp(8);
+        tempo.addView(tap, tapLp);
 
         View fill = new View(this); tempo.addView(fill, lp(0, 1, 1f));
         metroBtn = btn("METRO", PANEL2, TEXT, 12);
@@ -392,29 +473,19 @@ public class MainActivity extends Activity {
         tempo.addView(cfg, clp);
 
         // --- Duración en compases ---
+        TextView cap = label("DURACIÓN DE CADA CAPA, EN COMPASES  ·  ∞ = LIBRE", 10, DIM, true);
+        LinearLayout.LayoutParams caplp = lp(-1, -2, 0); caplp.topMargin = dp(10); caplp.leftMargin = dp(4);
+        col.addView(cap, caplp);
         LinearLayout bars = new LinearLayout(this);
         bars.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams blp = lp(-1, -2, 0); blp.topMargin = dp(10);
+        LinearLayout.LayoutParams blp = lp(-1, -2, 0); blp.topMargin = dp(4);
         col.addView(bars, blp);
-        TextView bl = label("COMPASES", 11, DIM, true); bl.setPadding(dp(4), 0, dp(8), 0);
-        bars.addView(bl);
+        addChip(bars, "∞", TAG_FREE, 0);
         int[] opts = {1, 2, 4, 8, 16, 32};
-        for (final int o : opts) {
-            Button c = btn(String.valueOf(o), PANEL2, TEXT, 14);
-            c.setTag(o);
-            c.setOnClickListener(v -> { engine.setPendingBars(o); refreshBars(); saveNow(); });
-            LinearLayout.LayoutParams cl = lp(0, dp(40), 1f); cl.leftMargin = dp(4);
-            bars.addView(c, cl);
-            barChips.add(c);
-        }
-        Button custom = btn("✎", PANEL2, TEXT, 14);
-        custom.setTag(-1);
-        custom.setOnClickListener(v -> promptNumber("Compases", engine.getPendingBars(), 1, 256, n -> { engine.setPendingBars(n); refreshBars(); saveNow(); }));
-        LinearLayout.LayoutParams cul = lp(0, dp(40), 1f); cul.leftMargin = dp(4);
-        bars.addView(custom, cul);
-        barChips.add(custom);
+        for (int o : opts) addChip(bars, String.valueOf(o), o, 4);
+        addChip(bars, "✎", TAG_CUSTOM, 4);
 
-        // --- Posición y nivel de entrada ---
+        // --- Posición, monitor y nivel de entrada ---
         LinearLayout pos = new LinearLayout(this);
         pos.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams plp = lp(-1, -2, 0); plp.topMargin = dp(12);
@@ -422,11 +493,17 @@ public class MainActivity extends Activity {
         posText = label("1 · 1", 30, TEXT, true);
         posText.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
         pos.addView(posText, lp(0, -2, 1f));
-        levelText = label("ENTRADA", 10, DIM, true);
-        levelText.setPadding(0, 0, dp(8), 0);
-        pos.addView(levelText);
+        monBtn = btn("MONITOR", PANEL2, TEXT, 11);
+        monBtn.setOnClickListener(v -> {
+            boolean on = !engine.isMonitorOn();
+            engine.setMonitorOn(on);
+            if (on) toast("Monitor activo: usá auriculares para evitar acople");
+            refreshMonitor();
+        });
+        LinearLayout.LayoutParams mlp = lp(-2, dp(34), 0); mlp.rightMargin = dp(8);
+        pos.addView(monBtn, mlp);
         levelBar = new LevelBar(this);
-        pos.addView(levelBar, lp(dp(110), dp(10), 0));
+        pos.addView(levelBar, lp(dp(70), dp(10), 0));
 
         // --- Lista de pistas ---
         ScrollView sv = new ScrollView(this);
@@ -442,7 +519,7 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams bl2 = lp(-1, dp(84), 0); bl2.topMargin = dp(10);
         col.addView(bottom, bl2);
         Button undo = btn("↶\nDESHACER", PANEL2, TEXT, 12);
-        undo.setOnClickListener(v -> { engine.undoLast(); });
+        undo.setOnClickListener(v -> engine.undoLast());
         bottom.addView(undo, lp(0, -1, 1f));
         recBtn = btn("REC", ACCENT, Color.WHITE, 22);
         recBtn.setOnClickListener(v -> engine.toggleRecord());
@@ -452,9 +529,28 @@ public class MainActivity extends Activity {
         playBtn.setOnClickListener(v -> engine.togglePlay());
         bottom.addView(playBtn, lp(0, -1, 1f));
 
-        refreshTempo(); refreshMetro(); refreshBars();
+        refreshTempo(); refreshMetro(); refreshBars(); refreshMonitor(); refreshInfo();
         ui.removeCallbacks(ticker);
         ui.post(ticker);
+    }
+
+    void addChip(LinearLayout bars, String text, final int tag, int leftMarginDp) {
+        Button c = btn(text, PANEL2, TEXT, 13);
+        c.setPadding(0, dp(8), 0, dp(8));
+        c.setTag(tag);
+        c.setOnClickListener(v -> {
+            if (tag == TAG_FREE) {
+                engine.setFreeLength(true);
+                toast("Libre: la 1ª capa dura hasta que toques REC de nuevo. Las siguientes usan su largo.");
+            } else if (tag == TAG_CUSTOM) {
+                promptNumber("Compases", engine.getPendingBars(), 1, 256, n -> { engine.setPendingBars(n); refreshBars(); saveNow(); });
+                return;
+            } else engine.setPendingBars(tag);
+            refreshBars(); saveNow();
+        });
+        LinearLayout.LayoutParams cl = lp(0, dp(40), 1f); cl.leftMargin = dp(leftMarginDp);
+        bars.addView(c, cl);
+        barChips.add(c);
     }
 
     void changeBpm(int d) {
@@ -462,16 +558,9 @@ public class MainActivity extends Activity {
         engine.setBpm(engine.getBpm() + d); refreshTempo(); saveNow();
     }
 
-    void changeBpb(int d) {
-        if (engine.isTempoLocked()) { toast("Para cambiar el compás borrá todas las pistas"); return; }
-        engine.setBeatsPerBar(engine.getBeatsPerBar() + d); refreshTempo(); saveNow();
-    }
-
     void refreshTempo() {
         bpmText.setText(String.valueOf(engine.getBpm()));
-        bpbText.setText(String.valueOf(engine.getBeatsPerBar()));
-        float a = engine.isTempoLocked() ? 0.45f : 1f;
-        bpmText.setAlpha(a); bpbText.setAlpha(a);
+        bpmText.setAlpha(engine.isTempoLocked() ? 0.45f : 1f);
     }
 
     void refreshMetro() {
@@ -480,32 +569,66 @@ public class MainActivity extends Activity {
         metroBtn.setTextColor(on ? ACCENT : TEXT);
     }
 
+    void refreshMonitor() {
+        boolean on = engine.isMonitorOn();
+        monBtn.setText(on ? "MONITOR ●" : "MONITOR ○");
+        monBtn.setTextColor(on ? ACCENT : TEXT);
+    }
+
     void refreshBars() {
+        boolean free = engine.isFreeLength();
         int sel = engine.getPendingBars();
         boolean isPreset = false;
+        Button custom = null;
         for (Button c : barChips) {
             int tag = (Integer) c.getTag();
-            boolean on = tag == sel;
-            if (on) isPreset = true;
+            if (tag == TAG_CUSTOM) custom = c;
+            boolean on = free ? tag == TAG_FREE : tag == sel;
+            if (on && tag != TAG_FREE && tag != TAG_CUSTOM) isPreset = true;
             c.setBackground(rect(on ? TEXT : PANEL2, 14, on ? 0 : LINE));
             c.setTextColor(on ? BG : TEXT);
         }
-        Button custom = barChips.get(barChips.size() - 1);
-        if (!isPreset) {
-            custom.setText(String.valueOf(sel));
-            custom.setBackground(rect(TEXT, 14, 0)); custom.setTextColor(BG);
-        } else custom.setText("✎");
+        if (custom != null) {
+            if (!free && !isPreset) {
+                custom.setText(String.valueOf(sel));
+                custom.setBackground(rect(TEXT, 14, 0)); custom.setTextColor(BG);
+            } else custom.setText("✎");
+        }
     }
 
     // =====================================================================
-    //  Ajustes: sonido del metrónomo, cuenta regresiva, latencia
+    //  Ajustes
     // =====================================================================
+    TextView section(String t) {
+        TextView v = label(t, 11, ACCENT, true);
+        v.setPadding(0, dp(20), 0, dp(4));
+        return v;
+    }
+
+    interface SliderCb { void on(int p); }
+
+    /** Etiqueta + deslizador; cb recibe el progreso y devuelve el texto de la etiqueta por medio de fmt. */
+    SeekBar slider(LinearLayout box, final TextView lab, final String prefix, final String suffix, int max, int progress, final SliderCb cb) {
+        lab.setText(prefix + progress + suffix);
+        SeekBar sb = new SeekBar(this);
+        sb.setMax(max); sb.setProgress(progress);
+        sb.setOnSeekBarChangeListener(new SimpleSeek() {
+            @Override void changed(int p) { lab.setText(prefix + p + suffix); cb.on(p); }
+        });
+        box.addView(lab);
+        box.addView(sb);
+        return sb;
+    }
+
     void showSettings() {
+        ScrollView sv = new ScrollView(this);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(8), dp(20), dp(8));
+        box.setPadding(dp(20), dp(0), dp(20), dp(8));
+        sv.addView(box);
 
-        box.addView(label("Sonido del metrónomo", 13, DIM, true));
+        // ---- Metrónomo ----
+        box.addView(section("METRÓNOMO"));
         Spinner sp = new Spinner(this);
         sp.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, Metronome.SOUND_NAMES));
         sp.setSelection(engine.getMetronomeSound());
@@ -514,33 +637,95 @@ public class MainActivity extends Activity {
             @Override public void onNothingSelected(AdapterView<?> p) { }
         });
         box.addView(sp);
+        TextView mvl = label("", 13, TEXT, false); mvl.setPadding(0, dp(10), 0, 0);
+        slider(box, mvl, "Volumen: ", "%", 150, Math.round(engine.getMetronomeVolume() * 100), p -> engine.setMetronomeVolume(p / 100f));
+        TextView cil = label("", 13, TEXT, false); cil.setPadding(0, dp(10), 0, 0);
+        slider(box, cil, "Cuenta regresiva: ", " tiempos", 8, engine.getCountInBeats(), p -> engine.setCountInBeats(p));
 
-        final TextView ci = label("", 13, TEXT, false);
-        ci.setPadding(0, dp(16), 0, 0);
-        box.addView(ci);
-        SeekBar sb1 = new SeekBar(this); sb1.setMax(8); sb1.setProgress(engine.getCountInBeats());
-        ci.setText("Cuenta regresiva: " + engine.getCountInBeats() + " tiempos");
-        sb1.setOnSeekBarChangeListener(new SimpleSeek() {
-            @Override void changed(int p) { engine.setCountInBeats(p); ci.setText("Cuenta regresiva: " + p + " tiempos"); }
+        LinearLayout bpbRow = new LinearLayout(this);
+        bpbRow.setGravity(Gravity.CENTER_VERTICAL);
+        bpbRow.setPadding(0, dp(10), 0, 0);
+        bpbRow.addView(label("Tiempos por compás", 13, TEXT, false), lp(0, -2, 1f));
+        final TextView bpbVal = label(String.valueOf(engine.getBeatsPerBar()), 18, TEXT, true);
+        bpbVal.setGravity(Gravity.CENTER);
+        Button bmn = btn("−", PANEL2, TEXT, 16), bpl = btn("+", PANEL2, TEXT, 16);
+        bmn.setOnClickListener(v -> {
+            if (engine.isTempoLocked()) { toast("Para cambiar el compás borrá todas las pistas"); return; }
+            engine.setBeatsPerBar(engine.getBeatsPerBar() - 1); bpbVal.setText(String.valueOf(engine.getBeatsPerBar()));
         });
-        box.addView(sb1);
-
-        final TextView lt = label("", 13, TEXT, false);
-        lt.setPadding(0, dp(16), 0, 0);
-        box.addView(lt);
-        int curMs = Math.round(engine.getLatencyCompFrames() * 1000f / SAMPLE_RATE);
-        lt.setText("Compensación de latencia: " + curMs + " ms");
-        SeekBar sb2 = new SeekBar(this); sb2.setMax(250); sb2.setProgress(curMs);
-        sb2.setOnSeekBarChangeListener(new SimpleSeek() {
-            @Override void changed(int p) { engine.setLatencyCompFrames(p * SAMPLE_RATE / 1000); lt.setText("Compensación de latencia: " + p + " ms"); }
+        bpl.setOnClickListener(v -> {
+            if (engine.isTempoLocked()) { toast("Para cambiar el compás borrá todas las pistas"); return; }
+            engine.setBeatsPerBar(engine.getBeatsPerBar() + 1); bpbVal.setText(String.valueOf(engine.getBeatsPerBar()));
         });
-        box.addView(sb2);
-        TextView hint = label("Si lo que grabás queda corrido respecto de lo que tocaste, subí este valor (empezá con 60–120 ms). Solo afecta a las próximas grabaciones.", 11, DIM, false);
-        hint.setPadding(0, dp(6), 0, 0);
-        box.addView(hint);
+        bpbRow.addView(bmn, lp(dp(40), dp(38), 0));
+        bpbRow.addView(bpbVal, lp(dp(40), -2, 0));
+        bpbRow.addView(bpl, lp(dp(40), dp(38), 0));
+        box.addView(bpbRow);
 
-        new AlertDialog.Builder(this).setTitle("Ajustes").setView(box)
-                .setPositiveButton("Listo", (d, w) -> saveNow()).show();
+        // ---- Entrada ----
+        box.addView(section("ENTRADA"));
+        final Switch mon = new Switch(this);
+        mon.setText("Escuchar mi instrumento (monitor)");
+        mon.setTextColor(TEXT);
+        mon.setChecked(engine.isMonitorOn());
+        mon.setOnCheckedChangeListener((b, on) -> { engine.setMonitorOn(on); refreshMonitor(); });
+        box.addView(mon);
+        TextView mgl = label("", 13, TEXT, false); mgl.setPadding(0, dp(8), 0, 0);
+        slider(box, mgl, "Nivel del monitor: ", "%", 200, Math.round(engine.getMonitorGain() * 100), p -> engine.setMonitorGain(p / 100f));
+        TextView mh = label("Usá auriculares: con el parlante el micrófono se escucha a sí mismo y chifla.", 11, DIM, false);
+        mh.setPadding(0, dp(4), 0, 0);
+        box.addView(mh);
+
+        // ---- Salida ----
+        box.addView(section("SALIDA"));
+        TextView ovl = label("", 13, TEXT, false);
+        slider(box, ovl, "Volumen general: ", "%", 150, Math.round(engine.getMasterVolume() * 100), p -> engine.setMasterVolume(p / 100f));
+
+        // ---- Latencia ----
+        box.addView(section("LATENCIA"));
+        final int rate = engine.sampleRate;
+        TextView ll = label("", 13, TEXT, false);
+        int curMs = Math.round(engine.getLatencyCompFrames() * 1000f / rate);
+        slider(box, ll, "Compensación: ", " ms", 250, Math.min(250, curMs), p -> {
+            engine.setLatencyCompFrames(p * rate / 1000);
+            if (audio != null) prefs.edit().putInt("cal_" + audio.name(), p).apply();
+            refreshInfo();
+        });
+        TextView lh = label("Corrige el retraso entre lo que tocás y lo que se graba. Solo afecta a las próximas grabaciones.", 11, DIM, false);
+        lh.setPadding(0, dp(4), 0, dp(8));
+        box.addView(lh);
+        Button meas = btn("MEDIR AUTOMÁTICAMENTE", ACCENT, Color.WHITE, 13);
+        meas.setOnClickListener(v -> startCalibrationFlow());
+        box.addView(meas, lp(-1, dp(46), 0));
+        final TextView desc = label(audio != null ? audio.describe() : "", 11, DIM, false);
+        desc.setPadding(0, dp(8), 0, 0);
+        box.addView(desc);
+
+        // ---- Motor de audio ----
+        box.addView(section("MOTOR DE AUDIO"));
+        Spinner eng = new Spinner(this);
+        eng.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item,
+                new String[]{"Automático (Oboe, el más rápido)", "Compatibilidad (clásico)"}));
+        final int curEngine = prefs.getInt("engine", 0);
+        eng.setSelection(curEngine);
+        eng.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            boolean first = true;
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (first) { first = false; return; }
+                if (pos == prefs.getInt("engine", 0)) return;
+                prefs.edit().putInt("engine", pos).apply();
+                restartAudio();
+                desc.setText(audio != null ? audio.describe() : "");
+            }
+            @Override public void onNothingSelected(AdapterView<?> p) { }
+        });
+        box.addView(eng);
+        TextView eh = label("Si notás chasquidos o la app falla al grabar, probá el modo de compatibilidad.", 11, DIM, false);
+        eh.setPadding(0, dp(4), 0, 0);
+        box.addView(eh);
+
+        new AlertDialog.Builder(this).setTitle("Ajustes").setView(sv)
+                .setPositiveButton("Listo", (d, w) -> { refreshInfo(); saveNow(); }).show();
     }
 
     abstract static class SimpleSeek implements SeekBar.OnSeekBarChangeListener {
@@ -551,11 +736,69 @@ public class MainActivity extends Activity {
     }
 
     // =====================================================================
+    //  Calibración automática de latencia
+    // =====================================================================
+    void startCalibrationFlow() {
+        new AlertDialog.Builder(this).setTitle("Medir latencia")
+                .setMessage("1. Sacá los auriculares: el sonido tiene que salir por el parlante del celular y volver al micrófono.\n"
+                        + "2. Subí el volumen de medios a más de la mitad.\n"
+                        + "3. Quedate en silencio. Vas a escuchar 5 clics.\n\n"
+                        + "Con auriculares Bluetooth no sirve.")
+                .setPositiveButton("Medir", (d, w) -> runCalibration())
+                .setNegativeButton("Cancelar", null).show();
+    }
+
+    void runCalibration() {
+        if (engine == null || audio == null) { toast("El audio no está activo"); return; }
+        engine.stop();
+        engine.startCalibration();
+        calDialog = new AlertDialog.Builder(this).setTitle("Midiendo…")
+                .setMessage("Escuchá los clics y no hagas ruido.")
+                .setCancelable(false)
+                .setNegativeButton("Cancelar", (d, w) -> abortCalibration()).show();
+        calPoll = new Runnable() {
+            @Override public void run() {
+                if (engine == null || calDialog == null) return;
+                int r = engine.takeCalibrationResult();
+                if (r == EngineCore.CAL_NO_RESULT) { ui.postDelayed(this, 100); return; }
+                calDialog.dismiss(); calDialog = null; calPoll = null;
+                finishCalibration(r);
+            }
+        };
+        ui.postDelayed(calPoll, 300);
+    }
+
+    void abortCalibration() {
+        if (calPoll != null) ui.removeCallbacks(calPoll);
+        calPoll = null;
+        if (calDialog != null) { calDialog.dismiss(); calDialog = null; }
+        if (engine != null && engine.getCalState() == EngineCore.CAL_RUNNING) engine.cancelCalibration();
+    }
+
+    void finishCalibration(int frames) {
+        int ms = frames >= 0 ? Math.round(frames * 1000f / engine.sampleRate) : -1;
+        if (ms < 5 || ms > 400) {
+            new AlertDialog.Builder(this).setTitle("No se pudo medir")
+                    .setMessage("No se escuchó bien el sonido de vuelta. Probá sin auriculares, con más volumen y en un lugar silencioso, o ajustá la compensación a mano.")
+                    .setPositiveButton("OK", null).show();
+            return;
+        }
+        prefs.edit().putInt("cal_" + audio.name(), ms).apply();
+        engine.setLatencyCompFrames(frames);
+        refreshInfo();
+        new AlertDialog.Builder(this).setTitle("Listo")
+                .setMessage("Latencia medida: " + ms + " ms.\nSe aplica a las próximas grabaciones y queda guardada para el motor " + audio.name() + ".")
+                .setPositiveButton("OK", null).show();
+    }
+
+    // =====================================================================
     //  Exportar WAV
     // =====================================================================
     void startExport() {
+        boolean anySolo = false;
+        for (Track t : engine.getTracks()) if (t.solo) anySolo = true;
         boolean any = false;
-        for (Track t : engine.getTracks()) if (!t.muted && t.volume > 0f) any = true;
+        for (Track t : engine.getTracks()) if (Exporter.audible(t, anySolo)) any = true;
         if (!any) { toast("No hay pistas audibles para exportar"); return; }
         String base = currentName.replaceAll("[^\\p{L}\\p{N} _-]", "").trim();
         if (base.isEmpty()) base = "LOOP";
@@ -572,13 +815,14 @@ public class MainActivity extends Activity {
         if (req != REQ_EXPORT || res != RESULT_OK || data == null || data.getData() == null || engine == null) return;
         final Uri uri = data.getData();
         final List<Track> snapshot = new ArrayList<>(engine.getTracks());
+        final int rate = engine.sampleRate;
         toast("Exportando…");
         io.execute(() -> {
             try {
                 short[] mix = Exporter.mixdown(snapshot);
                 try (OutputStream os = getContentResolver().openOutputStream(uri)) {
                     if (os == null) throw new java.io.IOException("No se pudo abrir el destino");
-                    WavWriter.write(os, mix, SAMPLE_RATE);
+                    WavWriter.write(os, mix, rate);
                 }
                 ui.post(() -> toast("WAV exportado"));
             } catch (final Exception e) {
@@ -599,12 +843,19 @@ public class MainActivity extends Activity {
     };
 
     void update() {
+        engine.pumpPending();  // tareas que no pueden hacerse en el hilo de audio
+
+        // Si se enchufaron o sacaron auriculares, el sistema corta el audio: se reabre solo.
+        if (audio != null && audio.needsRestart() && SystemClock.elapsedRealtime() - lastRestartMs > 1500) restartAudio();
+
         long p = engine.getPosition();
         int fpb = engine.framesPerBeat(), bpb = engine.getBeatsPerBar();
         int rs = engine.getRecState();
         boolean playing = engine.isPlaying();
 
-        if (p < 0) {
+        if (engine.getCalState() != EngineCore.CAL_IDLE) {
+            posText.setText("MIDIENDO");
+        } else if (p < 0) {
             long left = (-p + fpb - 1) / fpb;
             posText.setText("CUENTA " + left);
         } else if (playing) {
@@ -614,8 +865,8 @@ public class MainActivity extends Activity {
 
         blinkT++;
         if (rs == EngineCore.REC_RECORDING) {
-            recBtn.setText("● GRABANDO");
             boolean on = (blinkT / 8) % 2 == 0;
+            recBtn.setText(engine.isRecordingFreeOpen() ? "■ CERRAR LOOP" : "● GRABANDO");
             recBtn.setBackground(rect(on ? ACCENT : 0xFF8F2A23, 14, 0));
         } else if (rs == EngineCore.REC_ARMED) {
             recBtn.setText(p < 0 ? "LISTO…" : "ESPERANDO…");
@@ -642,7 +893,7 @@ public class MainActivity extends Activity {
             float frac = (p < 0 || !playing) ? 0f : (float) ((double) (p % t.lengthFrames()) / t.lengthFrames());
             r.bar.setFrac(frac, playing && p >= 0);
         }
-        if (audio != null && looperVisible) {
+        if (audio != null) {
             String err = audio.getLastError();
             if (err != null && !err.equals(shownError)) { shownError = err; toast(err); }
         }
@@ -660,6 +911,11 @@ public class MainActivity extends Activity {
         }
         int i = 0;
         for (Track t : ts) { addTrackRow(t, i++); }
+    }
+
+    void styleToggle(Button b, boolean on, int onFill) {
+        b.setBackground(rect(on ? onFill : PANEL2, 14, on ? 0 : LINE));
+        b.setTextColor(on ? (onFill == TEXT ? BG : Color.WHITE) : TEXT);
     }
 
     void addTrackRow(final Track t, int index) {
@@ -698,21 +954,23 @@ public class MainActivity extends Activity {
         });
         mid.addView(vol, lp(-1, dp(34), 0));
 
-        final Button mute = btn("M", t.muted ? ACCENT : PANEL2, t.muted ? Color.WHITE : TEXT, 15);
-        mute.setOnClickListener(v -> {
-            t.muted = !t.muted;
-            mute.setBackground(rect(t.muted ? ACCENT : PANEL2, 14, t.muted ? 0 : LINE));
-            mute.setTextColor(t.muted ? Color.WHITE : TEXT);
-            saveNow();
-        });
-        LinearLayout.LayoutParams ml = lp(dp(46), dp(46), 0); ml.gravity = Gravity.CENTER_VERTICAL; ml.rightMargin = dp(6);
+        final Button mute = btn("M", PANEL2, TEXT, 15);
+        styleToggle(mute, t.muted, ACCENT);
+        mute.setOnClickListener(v -> { t.muted = !t.muted; styleToggle(mute, t.muted, ACCENT); saveNow(); });
+        LinearLayout.LayoutParams ml = lp(dp(42), dp(46), 0); ml.gravity = Gravity.CENTER_VERTICAL; ml.rightMargin = dp(4);
         row.addView(mute, ml);
+
+        final Button solo = btn("S", PANEL2, TEXT, 15);
+        styleToggle(solo, t.solo, TEXT);
+        solo.setOnClickListener(v -> { t.solo = !t.solo; styleToggle(solo, t.solo, TEXT); });
+        LinearLayout.LayoutParams so = lp(dp(42), dp(46), 0); so.gravity = Gravity.CENTER_VERTICAL; so.rightMargin = dp(4);
+        row.addView(solo, so);
 
         Button del = btn("✕", PANEL2, TEXT, 15);
         del.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("¿Eliminar " + t.name + "?")
                 .setPositiveButton("Eliminar", (d, w) -> engine.deleteTrack(t.id))
                 .setNegativeButton("Cancelar", null).show());
-        LinearLayout.LayoutParams dl = lp(dp(46), dp(46), 0); dl.gravity = Gravity.CENTER_VERTICAL; dl.rightMargin = dp(8);
+        LinearLayout.LayoutParams dl = lp(dp(42), dp(46), 0); dl.gravity = Gravity.CENTER_VERTICAL; dl.rightMargin = dp(8);
         row.addView(del, dl);
 
         rows.add(new TrackRow(t, pb));

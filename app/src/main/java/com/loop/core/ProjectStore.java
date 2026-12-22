@@ -28,7 +28,8 @@ public final class ProjectStore {
     public static final class Loaded {
         public String name;
         public int bpm, beatsPerBar, countIn, metroSound, latencyComp, sampleRate, pendingBars;
-        public boolean metroOn;
+        public boolean metroOn, freeLen;
+        public float masterVol = 1f, metroVol = 1f, monitorGain = 1f;
         public final List<TrackData> tracks = new ArrayList<>();
     }
 
@@ -87,6 +88,10 @@ public final class ProjectStore {
         sb.append("metroSound=").append(e.getMetronomeSound()).append('\n');
         sb.append("latencyComp=").append(e.getLatencyCompFrames()).append('\n');
         sb.append("pendingBars=").append(e.getPendingBars()).append('\n');
+        sb.append("freeLen=").append(e.isFreeLength()).append('\n');
+        sb.append("masterVol=").append(e.getMasterVolume()).append('\n');
+        sb.append("metroVol=").append(e.getMetronomeVolume()).append('\n');
+        sb.append("monitorGain=").append(e.getMonitorGain()).append('\n');
         sb.append("trackCount=").append(ts.size()).append('\n');
         Set<String> keep = new HashSet<>();
         int n = 0;
@@ -119,6 +124,10 @@ public final class ProjectStore {
         l.metroSound = parseInt(kv.get("metroSound"), 0);
         l.latencyComp = parseInt(kv.get("latencyComp"), 0);
         l.pendingBars = parseInt(kv.get("pendingBars"), 4);
+        l.freeLen = "true".equals(kv.get("freeLen"));
+        l.masterVol = parseFloat(kv.get("masterVol"), 1f);
+        l.metroVol = parseFloat(kv.get("metroVol"), 1f);
+        l.monitorGain = parseFloat(kv.get("monitorGain"), 1f);
         int count = parseInt(kv.get("trackCount"), 0);
         for (int i = 0; i < count; i++) {
             String line = kv.get("track." + i);
